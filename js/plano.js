@@ -394,6 +394,7 @@ const Planos = (() => {
     revelar(caixa);
   }
 
+  let verPlanosMesmo = false; // aluno de turma com mensalidade em aberto que escolheu ver a assinatura individual
   async function render(p, { boasVindas = false, motivo = '', metodoInicial = 'cartao' } = {}) {
     const raiz = el('planosConteudo');
     pararEspera();
@@ -417,11 +418,28 @@ const Planos = (() => {
       raiz.innerHTML = `
         <section class="max-w-xl mx-auto bg-white rounded-[1.5rem] border border-slate-200 p-6 md:p-8 text-center">
           <span class="w-14 h-14 mx-auto rounded-2xl bg-emerald-700 text-white grid place-items-center">${Icone('grupo', 'w-7 h-7')}</span>
-          <h2 class="mt-4 text-xl font-bold text-navy-900">Seu acesso é pago pela sua ${ts[0]?.tipo === 'escola' ? 'escola' : 'turma'}</h2>
-          <p class="mt-2 text-slate-500">${ts.map((t) => `<b class="text-navy-900">${App.escapar(t.nome)}</b> · ${App.escapar(t.instituicao)}`).join('<br>')}</p>
-          <p class="mt-2 text-sm text-slate-500">Você não precisa assinar. Enquanto estiver aprovado na turma, todas as lições ficam liberadas.</p>
+          <h2 class="mt-4 text-xl font-bold text-navy-900">${ts.some((t) => t.cobranca === 'aluno') ? 'Seu acesso vem da mensalidade da sua turma' : `Seu acesso é pago pela sua ${ts[0]?.tipo === 'escola' ? 'escola' : 'turma'}`}</h2>
+          <p class="mt-2 text-slate-500">${ts.map((t) => `<b class="text-navy-900">${App.escapar(t.nome)}</b> · ${App.escapar(t.instituicao)}${t.cobranca === 'aluno' && t.pago_ate ? ` · paga até ${new Date(t.pago_ate).toLocaleDateString('pt-BR')}` : ''}`).join('<br>')}</p>
+          <p class="mt-2 text-sm text-slate-500">${ts.some((t) => t.cobranca === 'aluno') ? 'Você não precisa assinar. Renove a mensalidade na página da turma para continuar com as lições liberadas.' : 'Você não precisa assinar. Enquanto estiver aprovado na turma, todas as lições ficam liberadas.'}</p>
           <a href="#/curso" class="mt-6 inline-block font-semibold bg-navy-900 hover:bg-navy-800 text-white rounded-xl px-6 py-3 transition">Ir para a trilha</a>
         </section>`;
+      revelar(raiz);
+      return;
+    }
+    // Aluno aprovado numa turma em que ele paga o professor, com a mensalidade em aberto: aponta para a turma
+    const devendo = aluno && !p.premium && !App.modoApp() && !verPlanosMesmo ? (p.turmasEdu || []).find((t) => t.status === 'aprovado' && t.cobranca === 'aluno' && !t.ativa) : null;
+    if (devendo) {
+      el('planosTitulo').textContent = 'Seu acesso';
+      el('planosSub').textContent = 'Pela sua turma.';
+      raiz.innerHTML = `
+        <section class="max-w-xl mx-auto bg-white rounded-[1.5rem] border-2 border-brand-red p-6 md:p-8 text-center">
+          <span class="w-14 h-14 mx-auto rounded-2xl bg-brand-red text-white grid place-items-center">${Icone('grupo', 'w-7 h-7')}</span>
+          <h2 class="mt-4 text-xl font-bold text-navy-900">Pague a mensalidade da sua turma</h2>
+          <p class="mt-2 text-slate-500">Você está na turma <b class="text-navy-900">${App.escapar(devendo.nome)}</b> · ${App.escapar(devendo.instituicao)}. O acesso às lições vem da mensalidade de ${precoBR(devendo.preco)} paga ao professor.</p>
+          <a href="#/turma?id=${devendo.id}" class="mt-6 inline-block font-semibold bg-brand-red hover:bg-brand-redDark text-white rounded-xl px-6 py-3 transition">Pagar a mensalidade</a>
+          <p class="mt-4 text-sm text-slate-500">Prefere a assinatura individual do English Smart? <button type="button" id="btnVerPlanos" class="font-semibold text-navy-700 hover:underline">Ver planos</button></p>
+        </section>`;
+      el('btnVerPlanos').addEventListener('click', () => { verPlanosMesmo = true; render(p, { boasVindas, motivo, metodoInicial }); });
       revelar(raiz);
       return;
     }

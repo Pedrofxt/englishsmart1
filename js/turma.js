@@ -43,7 +43,7 @@ const Turma = (() => {
                 <span class="block font-bold text-navy-900 truncate">${esc(t.nome)}</span>
                 <span class="block text-sm text-slate-500 truncate">${t.tipo === 'escola' ? 'Escola' : 'Professor'} · ${esc(t.instituicao)}</span>
               </span>
-              <span class="shrink-0 text-xs font-bold rounded-full px-3 py-1 ${t.status !== 'aprovado' ? 'bg-amber-100 text-amber-800' : t.ativa ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-700'}">${t.status !== 'aprovado' ? 'Aguardando aprovação' : t.ativa ? 'Acesso liberado' : 'Aguardando pagamento da escola'}</span>
+              <span class="shrink-0 text-xs font-bold rounded-full px-3 py-1 ${t.status !== 'aprovado' ? 'bg-amber-100 text-amber-800' : t.ativa ? 'bg-emerald-100 text-emerald-800' : t.cobranca === 'aluno' ? 'bg-red-100 text-red-800' : 'bg-slate-100 text-slate-700'}">${t.status !== 'aprovado' ? 'Aguardando aprovação' : t.ativa ? (t.cobranca === 'aluno' ? `Pago até ${new Date(t.pago_ate).toLocaleDateString('pt-BR')}` : 'Acesso liberado') : t.cobranca === 'aluno' ? (App.modoApp() ? 'Mensalidade pendente' : 'Pagar mensalidade') : 'Aguardando pagamento da escola'}</span>
             </a>`).join('') : '<div class="bg-white rounded-2xl border border-dashed border-slate-300 p-8 text-center text-slate-500">Você ainda não participa de nenhuma turma.</div>'}
         </div>
       </div>`;
@@ -80,10 +80,12 @@ const Turma = (() => {
           ${t.gerencia ? `<div class="mt-4 flex flex-wrap items-center gap-2"><span class="text-sm text-white/70">Código da turma:</span><b class="font-mono tracking-widest bg-white/10 rounded-lg px-3 py-1">${esc(t.codigo)}</b><button type="button" id="btnCopiarTurma" class="text-sm font-semibold bg-white text-navy-900 rounded-lg px-3 py-1.5">Copiar link de convite</button></div>` : ''}
         </div>
       </section>
+      ${!t.gerencia && t.cobranca === 'aluno' ? '<div id="turmaMensalidade" class="mt-5"></div>' : ''}
       <nav class="mt-5 flex gap-2 overflow-x-auto pb-1" aria-label="Seções da turma">
         ${abas.map(([k, n, ic]) => `<button type="button" data-aba-turma="${k}" class="shrink-0 inline-flex items-center gap-2 text-sm font-semibold rounded-full px-4 py-2 transition ${k === aba ? 'bg-navy-900 text-white' : 'bg-white border border-slate-200 text-navy-900 hover:border-navy-900'}">${Icone(ic, 'w-4 h-4')}${n}</button>`).join('')}
       </nav>
       <div id="turmaAba" class="mt-5"></div>`;
+    if (el('turmaMensalidade')) mensalidade(el('turmaMensalidade'), t);
     el('btnCopiarTurma')?.addEventListener('click', async () => {
       try { await navigator.clipboard.writeText(linkTurma(t.codigo)); App.toast('Link de convite copiado.'); } catch { prompt('Copie o link:', linkTurma(t.codigo)); }
     });
@@ -93,6 +95,84 @@ const Turma = (() => {
       abrirAba(b.dataset.abaTurma);
     }));
     abrirAba(aba);
+  }
+
+  // ---------- Mensalidade da turma (aluno paga o professor; o Mercado Pago repassa na hora) ----------
+  const brl = (v) => Number(v || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  let vigiaTurma = null;
+  async function chamar(acao, extra = {}) {
+    const { data, error } = await sb.functions.invoke('mercadopago', { body: { acao, turma: atual.id, ...extra } });
+    if (error) { let m = 'Não foi possível falar com o Mercado Pago agora.'; try { m = (await error.context.json()).erro || m; } catch {} throw new Error(m); }
+    if (data?.erro) throw new Error(data.erro);
+    return data;
+  }
+  function mensalidade(caixa, t) {
+    clearInterval(vigiaTurma);
+    const emDia = t.pago_ate && new Date(t.pago_ate).getTime() > Date.now();
+    const vence = emDia ? Math.ceil((new Date(t.pago_ate).getTime() - Date.now()) / 864e5) : 0;
+    if (App.modoApp()) {
+      caixa.innerHTML = emDia ? '' : '<div class="bg-amber-50 border border-amber-200 rounded-2xl p-5 text-amber-900"><b>Mensalidade pendente.</b> Fale com o seu professor para liberar o acesso às lições desta turma.</div>';
+      return;
+    }
+    caixa.innerHTML = `
+      <div class="bg-white rounded-2xl border-2 ${emDia ? 'border-emerald-200' : 'border-brand-red'} p-5 md:p-6">
+        <div class="flex flex-col sm:flex-row sm:items-center gap-4">
+          <span class="w-12 h-12 shrink-0 rounded-xl ${emDia ? 'bg-emerald-600' : 'bg-brand-red'} text-white grid place-items-center">${Icone('cartao', 'w-6 h-6')}</span>
+          <div class="flex-1">
+            <h2 class="font-bold text-navy-900">${emDia ? `Mensalidade paga até ${new Date(t.pago_ate).toLocaleDateString('pt-BR')}` : 'Pague a mensalidade para liberar as lições'}</h2>
+            <p class="text-sm text-slate-600">${brl(t.preco)} por mês, pagos ao ${t.tipo === 'escola' ? 'responsável pela turma' : `professor ${esc(t.professor || t.instituicao)}`}. Cada pagamento libera 30 dias de acesso às lições do curso.${emDia && vence <= 5 ? ` <b class="text-amber-700">Vence em ${vence} dia(s).</b>` : ''}</p>
+          </div>
+        </div>
+        <div class="mt-4 flex flex-wrap gap-2">
+          <button type="button" id="btnTurmaPix" class="font-semibold bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl px-5 py-3">${emDia ? 'Renovar com Pix' : 'Pagar com Pix'}</button>
+          <button type="button" id="btnTurmaCartao" class="font-semibold bg-navy-900 hover:bg-navy-800 text-white rounded-xl px-5 py-3">${emDia ? 'Renovar com cartão' : 'Pagar com cartão'}</button>
+        </div>
+        <div id="turmaPagResultado" class="mt-4"></div>
+      </div>`;
+    el('btnTurmaPix').addEventListener('click', async (e) => {
+      const bt = e.currentTarget; const txt = bt.textContent; setLoading(bt, true);
+      try {
+        const { pagamento } = await chamar('turma_pix');
+        el('turmaPagResultado').innerHTML = `
+          <div class="grid sm:grid-cols-[auto_1fr] gap-4 items-center">
+            ${pagamento.qr_base64 ? `<img src="data:image/png;base64,${pagamento.qr_base64}" alt="QR Code do Pix" class="w-44 h-44 rounded-xl border border-slate-200 bg-white" />` : ''}
+            <div><p class="font-semibold text-navy-900">Pague ${brl(pagamento.valor)} com o Pix</p><p class="text-sm text-slate-500">Escaneie o QR Code ou copie o código. O acesso é liberado assim que o pagamento cair.</p>
+            <textarea readonly rows="3" class="campo mt-2 font-mono text-xs" aria-label="Código Pix copia e cola">${esc(pagamento.qr_code)}</textarea>
+            <button type="button" id="btnCopiarPixTurma" class="mt-2 font-semibold bg-navy-900 text-white rounded-xl px-4 py-2 text-sm">Copiar código Pix</button>
+            <p id="turmaPagStatus" class="mt-2 text-sm text-slate-500">Aguardando pagamento…</p></div>
+          </div>`;
+        el('btnCopiarPixTurma').addEventListener('click', async () => { try { await navigator.clipboard.writeText(pagamento.qr_code); App.toast('Código Pix copiado.'); } catch {} });
+        vigiaTurma = setInterval(async () => {
+          if (!el('turmaPagStatus')) return clearInterval(vigiaTurma);
+          try {
+            const r = await chamar('turma_status');
+            if (r.pagamento?.status === 'pago') {
+              clearInterval(vigiaTurma);
+              App.toast('Pagamento confirmado! As lições estão liberadas.');
+              if (typeof Som !== 'undefined') Som.tocar('sucesso');
+              App.limparPerfil(); await App.perfil(true);
+              mensalidade(caixa, { ...t, pago_ate: r.pago_ate });
+            }
+          } catch {}
+        }, 5000);
+      } catch (err) { el('turmaPagResultado').innerHTML = `<p class="text-sm text-red-700">${esc(err.message)}</p>`; }
+      finally { if (bt.isConnected) setLoading(bt, false, txt); }
+    });
+    el('btnTurmaCartao').addEventListener('click', async (e) => {
+      const bt = e.currentTarget; const txt = bt.textContent; setLoading(bt, true);
+      try {
+        const voltar = location.protocol === 'https:' ? `${location.origin}${location.pathname}#/turma?id=${t.id}&pago=1` : undefined;
+        const { link } = await chamar('turma_cartao', { voltar });
+        location.href = link;
+      } catch (err) { el('turmaPagResultado').innerHTML = `<p class="text-sm text-red-700">${esc(err.message)}</p>`; setLoading(bt, false, txt); }
+    });
+    // voltou do cartão: confere o pagamento
+    if (/[?&]pago=1/.test(location.hash) && !emDia) {
+      chamar('turma_status').then((r) => {
+        if (r.pagamento?.status === 'pago') { App.toast('Pagamento confirmado! As lições estão liberadas.'); App.limparPerfil(); App.perfil(true); mensalidade(caixa, { ...t, pago_ate: r.pago_ate }); }
+        else App.toast('Seu pagamento está sendo processado. O acesso é liberado assim que o Mercado Pago confirmar.');
+      }).catch(() => {});
+    }
   }
 
   function abrirAba(aba) {
@@ -203,10 +283,11 @@ const Turma = (() => {
     const { data, error } = await sb.rpc('alunos_turma_edu', { p_turma: turmaId });
     if (error) { raiz.innerHTML = `<p class="text-red-700">${esc(error.message)}</p>`; return; }
     const pend = (data || []).filter((a) => a.status === 'pendente'), aprov = (data || []).filter((a) => a.status === 'aprovado');
+    const cobraAluno = atual?.id === turmaId && atual?.cobranca === 'aluno' && !App.modoApp();
     const linha = (a) => `
       <li class="flex items-center gap-3 py-3">
         <span class="w-9 h-9 rounded-full bg-navy-700 text-white font-bold grid place-items-center shrink-0">${esc((a.nome || '?').charAt(0).toUpperCase())}</span>
-        <span class="flex-1 min-w-0"><span class="block font-semibold text-navy-900 truncate">${esc(a.nome)}</span><span class="block text-xs text-slate-500 truncate">${esc(a.email)}${a.nivel_num ? ` · Nível ${a.nivel_num}` : ''}</span></span>
+        <span class="flex-1 min-w-0"><span class="block font-semibold text-navy-900 truncate">${esc(a.nome)}</span><span class="block text-xs text-slate-500 truncate">${esc(a.email)}${a.nivel_num ? ` · Nível ${a.nivel_num}` : ''}</span>${cobraAluno && a.status === 'aprovado' ? `<span class="block text-xs font-semibold ${a.pago_ate && new Date(a.pago_ate) > new Date() ? 'text-emerald-700' : 'text-red-700'}">${a.pago_ate && new Date(a.pago_ate) > new Date() ? `Pago até ${new Date(a.pago_ate).toLocaleDateString('pt-BR')}` : 'Mensalidade em aberto'}</span>` : ''}</span>
         ${a.status === 'pendente' ? `
           <button type="button" data-decidir="aprovar" data-aluno="${a.id}" class="text-sm font-semibold bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-1.5">Aprovar</button>
           <button type="button" data-decidir="recusar" data-aluno="${a.id}" class="text-sm font-semibold border border-slate-200 text-slate-600 rounded-lg px-3 py-1.5">Recusar</button>`
@@ -216,7 +297,7 @@ const Turma = (() => {
       <div class="grid lg:grid-cols-2 gap-4">
         <section class="bg-white rounded-2xl border border-slate-200 p-5">
           <h3 class="font-bold text-navy-900">Pedidos de entrada <span class="text-sm font-semibold text-amber-700">${pend.length}</span></h3>
-          ${App.modoApp() ? '' : '<p class="text-xs text-slate-500">Cada aluno aprovado entra na próxima fatura da instituição (escola: −10%; professor: −5%).</p>'}
+          ${App.modoApp() ? '' : cobraAluno ? `<p class="text-xs text-slate-500">Nesta turma cada aluno paga a mensalidade de ${brl(atual.preco)} pelo site, e o valor cai na sua conta Mercado Pago. O acesso às lições é liberado quando ele paga.</p>` : '<p class="text-xs text-slate-500">Cada aluno aprovado entra na próxima fatura da instituição (escola: −10%; professor: −5%).</p>'}
           <ul class="mt-2 divide-y divide-slate-100">${pend.map(linha).join('') || '<li class="py-3 text-sm text-slate-500">Nenhum pedido pendente.</li>'}</ul>
           ${pend.length > 1 ? '<button type="button" id="btnAprovarTodos" class="mt-2 text-sm font-semibold text-emerald-800 hover:underline">Aprovar todos</button>' : ''}
         </section>

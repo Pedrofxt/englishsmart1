@@ -2423,3 +2423,229 @@ alter table public.denuncias add column if not exists nome text;
 alter table public.denuncias add column if not exists papel text;
 alter table public.denuncias add column if not exists status text not null default 'aberta';
 alter table public.denuncias add column if not exists resolvida_em timestamptz;
+-- =====================================================================
+-- Repasse automático para professores independentes (Split de Pagamentos do Mercado Pago)
+-- Numa turma com cobranca = 'aluno', cada aluno paga a mensalidade que o professor definiu.
+-- O Mercado Pago divide o pagamento na hora: a taxa da plataforma vai para o English Smart
+-- e o restante cai direto na conta Mercado Pago do professor (conectada por OAuth).
+-- Alunos dessas turmas não entram na fatura do professor.
+-- =====================================================================
+alter table public.turmas add column if not exists cobranca text not null default 'instituicao';
+alter table public.turmas add column if not exists preco numeric(8,2);
+alter table public.turmas drop constraint if exists turmas_cobranca_check;
+alter table public.turmas add constraint turmas_cobranca_check check (cobranca in ('instituicao', 'aluno'));
+alter table public.turmas drop constraint if exists turmas_preco_check;
+alter table public.turmas add constraint turmas_preco_check check (preco is null or preco between 35 and 999);
+alter table public.turma_alunos add column if not exists pago_ate timestamptz;
+
+-- Conta Mercado Pago do professor (tokens só a função do servidor lê)
+create table if not exists public.mp_vendedores (
+  instituicao_id uuid primary key references public.instituicoes(id) on delete cascade,
+  mp_user_id text not null,
+  access_token text not null,
+  refresh_token text,
+  expira_em timestamptz,
+  conectado_em timestamptz not null default now()
+);
+alter table public.mp_vendedores enable row level security;
+revoke all on public.mp_vendedores from anon, authenticated;
+
+-- Pedido de conexão em andamento (o "state" do OAuth), vale 30 minutos
+create table if not exists public.mp_oauth_estados (
+  estado text primary key,
+  instituicao_id uuid not null references public.instituicoes(id) on delete cascade,
+  criado_em timestamptz not null default now()
+);
+alter table public.mp_oauth_estados enable row level security;
+revoke all on public.mp_oauth_estados from anon, authenticated;
+
+-- Mensalidades pagas pelos alunos ao professor
+create table if not exists public.pagamentos_turma (
+  id uuid primary key default gen_random_uuid(),
+  turma_id uuid references public.turmas(id) on delete set null,
+  aluno_id uuid references public.alunos(id) on delete set null,
+  instituicao_id uuid not null references public.instituicoes(id) on delete cascade,
+  valor numeric(8,2) not null,
+  taxa numeric(8,2) not null,
+  status text not null default 'aberto' check (status in ('aberto', 'pago', 'cancelado')),
+  mp_id text,
+  qr_code text, qr_base64 text, expira_em timestamptz,
+  criado_em timestamptz not null default now(),
+  pago_em timestamptz
+);
+create index if not exists pagamentos_turma_inst_idx on public.pagamentos_turma (instituicao_id, criado_em desc);
+create index if not exists pagamentos_turma_aluno_idx on public.pagamentos_turma (aluno_id, turma_id, criado_em desc);
+alter table public.pagamentos_turma enable row level security;
+revoke all on public.pagamentos_turma from anon, authenticated;
+
+-- Taxa da plataforma por aluno/mês nas turmas em que o aluno paga (= o que o professor pagaria: R$ 29,99 − 5%)
+create or replace function public.taxa_turma()
+ returns numeric language sql stable set search_path to ''
+as $$ select round(public.preco_aluno('mensal') * (100 - public.desconto_inst('professor')) / 100, 2) $$;
+
+-- Acesso: turma paga pela instituição (fatura em dia) OU turma em que o próprio aluno pagou a mensalidade
+create or replace function public.eh_assinante(p_aluno uuid default null::uuid)
+ returns boolean language sql stable security definer set search_path to ''
+as $function$
+  select public.eh_admin() and p_aluno is null
+      or exists (select 1 from public.assinaturas
+                  where aluno_id = coalesce(p_aluno, auth.uid()) and (pago_ate > now() or cortesia_ate > now()))
+      or exists (select 1 from public.turma_alunos ta join public.turmas t on t.id = ta.turma_id
+                  where ta.aluno_id = coalesce(p_aluno, auth.uid()) and ta.status = 'aprovado' and t.instituicao_id is not null
+                    and ((t.cobranca = 'instituicao' and public.inst_ativa(t.instituicao_id))
+                      or (t.cobranca = 'aluno' and ta.pago_ate > now())));
+$function$;
+
+-- Fatura do professor/escola: só conta alunos de turmas pagas pela instituição
+create or replace function public.qtd_alunos_inst(p_inst uuid)
+ returns integer language sql stable security definer set search_path to ''
+as $function$
+  select count(distinct ta.aluno_id)::int from public.turma_alunos ta join public.turmas t on t.id = ta.turma_id
+   where t.instituicao_id = p_inst and ta.status = 'aprovado' and t.cobranca = 'instituicao';
+$function$;
+
+-- Aprovar aluno: cobrança proporcional só em turma paga pela instituição
+create or replace function public.decidir_aluno_turma(p_turma uuid, p_aluno uuid, p_acao text)
+ returns void language plpgsql security definer set search_path to ''
+as $function$
+declare v_inst uuid; v_cob text; v_ins public.instituicoes; v_ja boolean; v_dias int; v_total int; v_valor numeric;
+begin
+  if not public.gerencia_turma(p_turma) then raise exception 'Acesso negado.'; end if;
+  select instituicao_id, cobranca into v_inst, v_cob from public.turmas where id = p_turma;
+  if p_acao = 'aprovar' then
+    select exists (select 1 from public.turma_alunos ta join public.turmas t on t.id = ta.turma_id
+                    where t.instituicao_id = v_inst and t.cobranca = 'instituicao' and ta.aluno_id = p_aluno and ta.status = 'aprovado') into v_ja;
+    update public.turma_alunos set status = 'aprovado', aprovado_em = now() where turma_id = p_turma and aluno_id = p_aluno and status = 'pendente';
+    if not found then raise exception 'Pedido não encontrado.'; end if;
+    select * into v_ins from public.instituicoes where id = v_inst;
+    if v_cob = 'instituicao' and not v_ja and v_ins.pago_ate > now() then
+      v_total := case when v_ins.ciclo = 'anual' then 365 else 30 end;
+      v_dias := least(v_total, greatest(1, ceil(extract(epoch from (v_ins.pago_ate - interval '3 days' - now())) / 86400)::int));
+      v_valor := round(public.preco_aluno(v_ins.ciclo) * (100 - public.desconto_inst(v_ins.tipo)) / 100 * v_dias / v_total, 2);
+      if v_valor > 0 then
+        insert into public.cobrancas_proporcionais (instituicao_id, aluno_id, dias, valor) values (v_inst, p_aluno, v_dias, v_valor);
+      end if;
+    end if;
+  elsif p_acao in ('recusar', 'remover') then
+    delete from public.turma_alunos where turma_id = p_turma and aluno_id = p_aluno;
+  else
+    raise exception 'Ação inválida.';
+  end if;
+end $function$;
+
+-- Professor independente: quem paga a turma e quanto
+create or replace function public.definir_cobranca_turma(p_turma uuid, p_cobranca text, p_preco numeric default null)
+ returns void language plpgsql security definer set search_path to ''
+as $function$
+declare t public.turmas; i public.instituicoes;
+begin
+  select * into t from public.turmas where id = p_turma;
+  select * into i from public.instituicoes where id = t.instituicao_id;
+  if t.id is null or i.dono is distinct from auth.uid() then raise exception 'Só o professor dono da turma muda a cobrança.'; end if;
+  if i.tipo <> 'professor' then raise exception 'Por enquanto, só professores independentes recebem dos alunos pelo site.'; end if;
+  if p_cobranca = 'instituicao' then
+    update public.turmas set cobranca = 'instituicao' where id = p_turma;
+  elsif p_cobranca = 'aluno' then
+    if not exists (select 1 from public.mp_vendedores where instituicao_id = i.id) then raise exception 'Conecte sua conta do Mercado Pago na aba Financeiro antes.'; end if;
+    if p_preco is null or p_preco < 35 or p_preco > 999 then raise exception 'Defina uma mensalidade entre R$ 35,00 e R$ 999,00.'; end if;
+    update public.turmas set cobranca = 'aluno', preco = round(p_preco, 2) where id = p_turma;
+  else
+    raise exception 'Opção inválida.';
+  end if;
+end $function$;
+
+-- Situação da conexão com o Mercado Pago e os recebimentos (professor dono)
+create or replace function public.meus_recebimentos()
+ returns jsonb language plpgsql stable security definer set search_path to ''
+as $function$
+declare i public.instituicoes; v public.mp_vendedores;
+begin
+  select * into i from public.instituicoes where dono = auth.uid();
+  if i.id is null then raise exception 'Acesso restrito a professores.'; end if;
+  select * into v from public.mp_vendedores where instituicao_id = i.id;
+  return jsonb_build_object(
+    'pode', i.tipo = 'professor', 'conectado', v.instituicao_id is not null, 'conectado_em', v.conectado_em,
+    'conta', case when v.mp_user_id is null then null else '•••' || right(v.mp_user_id, 4) end,
+    'taxa', public.taxa_turma(),
+    'turmas', coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'nome', t.nome, 'preco', t.preco,
+                 'pagantes', (select count(*) from public.turma_alunos where turma_id = t.id and status = 'aprovado' and pago_ate > now()),
+                 'aprovados', (select count(*) from public.turma_alunos where turma_id = t.id and status = 'aprovado')) order by t.nome)
+               from public.turmas t where t.instituicao_id = i.id and t.cobranca = 'aluno'), '[]'::jsonb),
+    'mes', jsonb_build_object(
+      'bruto', coalesce((select sum(valor) from public.pagamentos_turma where instituicao_id = i.id and status = 'pago' and pago_em >= date_trunc('month', now())), 0),
+      'taxa', coalesce((select sum(taxa) from public.pagamentos_turma where instituicao_id = i.id and status = 'pago' and pago_em >= date_trunc('month', now())), 0)),
+    'pagamentos', coalesce((select jsonb_agg(x order by x->>'pago_em' desc) from (
+        select jsonb_build_object('aluno', a.nome, 'turma', t.nome, 'valor', p.valor, 'taxa', p.taxa, 'pago_em', p.pago_em) x
+          from public.pagamentos_turma p left join public.alunos a on a.id = p.aluno_id left join public.turmas t on t.id = p.turma_id
+         where p.instituicao_id = i.id and p.status = 'pago' order by p.pago_em desc limit 100) s), '[]'::jsonb));
+end $function$;
+
+-- Desconectar: só sem turmas cobrando dos alunos
+create or replace function public.desconectar_mp()
+ returns void language plpgsql security definer set search_path to ''
+as $function$
+declare i public.instituicoes;
+begin
+  select * into i from public.instituicoes where dono = auth.uid();
+  if i.id is null then raise exception 'Acesso restrito a professores.'; end if;
+  if exists (select 1 from public.turmas where instituicao_id = i.id and cobranca = 'aluno') then
+    raise exception 'Antes de desconectar, mude as turmas em que os alunos pagam para "eu pago a plataforma".';
+  end if;
+  delete from public.mp_vendedores where instituicao_id = i.id;
+end $function$;
+
+-- Turmas do professor/escola: mostra a cobrança de cada uma
+create or replace function public.minhas_turmas_edu()
+ returns jsonb language sql stable security definer set search_path to ''
+as $function$
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'id', t.id, 'nome', t.nome, 'descricao', t.descricao, 'codigo', t.codigo, 'sala', t.sala, 'criada_em', t.criada_em,
+    'professor_id', t.professor_id, 'professor', (select nome from public.educadores where id = t.professor_id),
+    'cobranca', t.cobranca, 'preco', t.preco,
+    'pagantes', (select count(*) from public.turma_alunos where turma_id = t.id and status = 'aprovado' and pago_ate > now()),
+    'aprovados', (select count(*) from public.turma_alunos where turma_id = t.id and status = 'aprovado'),
+    'pendentes', (select count(*) from public.turma_alunos where turma_id = t.id and status = 'pendente')) order by t.criada_em), '[]'::jsonb)
+  from public.turmas t where public.gerencia_turma(t.id);
+$function$;
+
+-- Alunos da turma: até quando cada um pagou (turmas em que o aluno paga)
+create or replace function public.alunos_turma_edu(p_turma uuid)
+ returns jsonb language plpgsql stable security definer set search_path to ''
+as $function$
+begin
+  if not public.gerencia_turma(p_turma) then raise exception 'Acesso negado.'; end if;
+  return coalesce((select jsonb_agg(jsonb_build_object('id', a.id, 'nome', a.nome, 'email', a.email, 'avatar', a.avatar, 'nivel_num', a.nivel_num,
+                     'status', ta.status, 'solicitado_em', ta.solicitado_em, 'aprovado_em', ta.aprovado_em, 'pago_ate', ta.pago_ate) order by ta.status desc, a.nome)
+                   from public.turma_alunos ta join public.alunos a on a.id = ta.aluno_id where ta.turma_id = p_turma), '[]'::jsonb);
+end $function$;
+
+-- Dados da turma para quem participa: cobrança e, para o aluno, até quando pagou
+create or replace function public.turma_info(p_turma uuid)
+ returns jsonb language plpgsql stable security definer set search_path to ''
+as $function$
+declare r record; v_pago timestamptz; v_status text;
+begin
+  if not public.participa_turma(p_turma) then raise exception 'Você não participa desta turma.'; end if;
+  select t.id, t.nome, t.descricao, t.codigo, t.sala, t.instituicao_id, t.cobranca, t.preco, i.nome as inst, i.tipo, e.nome as professor
+    into r from public.turmas t join public.instituicoes i on i.id = t.instituicao_id left join public.educadores e on e.id = t.professor_id where t.id = p_turma;
+  select pago_ate, status into v_pago, v_status from public.turma_alunos where turma_id = p_turma and aluno_id = auth.uid();
+  return jsonb_build_object('id', r.id, 'nome', r.nome, 'descricao', r.descricao, 'codigo', r.codigo, 'sala', r.sala, 'instituicao_id', r.instituicao_id,
+    'instituicao', r.inst, 'tipo', r.tipo, 'professor', r.professor, 'gerencia', public.gerencia_turma(p_turma),
+    'cobranca', r.cobranca, 'preco', r.preco, 'meu_status', v_status, 'pago_ate', v_pago);
+end $function$;
+
+-- Contexto do aluno: cada turma diz quem paga, o preço e até quando ele pagou
+do $mig$
+declare d text;
+begin
+  d := pg_get_functiondef('public.meu_contexto()'::regprocedure);
+  if position('''cobranca'', t.cobranca' in d) = 0 then
+    d := replace(d, '''ativa'', public.inst_ativa(ins.id)) order by ta.solicitado_em)',
+      '''ativa'', case when t.cobranca = ''aluno'' then coalesce(ta.pago_ate > now(), false) else public.inst_ativa(ins.id) end, ''cobranca'', t.cobranca, ''preco'', t.preco, ''pago_ate'', ta.pago_ate) order by ta.solicitado_em)');
+    if position('''cobranca'', t.cobranca' in d) = 0 then raise exception 'trecho de meu_contexto não encontrado'; end if;
+    execute d;
+  end if;
+end $mig$;
+
+revoke execute on function public.taxa_turma(), public.definir_cobranca_turma(uuid, text, numeric), public.meus_recebimentos(), public.desconectar_mp() from public, anon;
+grant execute on function public.taxa_turma(), public.definir_cobranca_turma(uuid, text, numeric), public.meus_recebimentos(), public.desconectar_mp() to authenticated;

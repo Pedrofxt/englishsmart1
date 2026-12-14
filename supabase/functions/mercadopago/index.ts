@@ -11,6 +11,14 @@
 //   { acao: 'fatura_pix', id }          → escola/professor: Pix da fatura da instituição
 //   { acao: 'fatura_cartao', id, voltar } → escola/professor: link de pagamento (cartão) da fatura
 //   { acao: 'fatura_status', id }       → confere se a fatura foi paga
+//   { acao: 'mp_conectar' }             → professor independente: link para conectar a conta Mercado Pago (OAuth)
+//   { acao: 'turma_pix', turma }        → aluno: Pix da mensalidade de uma turma em que o aluno paga o professor
+//   { acao: 'turma_cartao', turma, voltar } → aluno: link de pagamento (cartão) da mensalidade da turma
+//   { acao: 'turma_status', turma }     → confere se a mensalidade da turma foi paga
+//
+// Repasse ao professor (Split de Pagamentos 1:1): o pagamento é criado com o token da conta do professor
+// e a taxa da plataforma vai em application_fee (Pix) ou marketplace_fee (cartão). O Mercado Pago divide na hora.
+// Retorno do OAuth: GET nesta mesma URL com ?code=&state= (cadastre-a como Redirect URL da aplicação).
 //
 // Avisos do Mercado Pago (webhook): subscription_preapproval, subscription_authorized_payment e payment (Pix).
 // Nunca confiamos no conteúdo do aviso: sempre buscamos os dados direto na API do Mercado Pago.
@@ -20,6 +28,8 @@
 //   MP_WEBHOOK_SECRET  Assinatura secreta dos webhooks (recomendado)
 //   PLANO_VALOR        opcional, padrão 29.99
 //   PLANO_ANUAL_VALOR  opcional, padrão 299.90
+//   MP_CLIENT_ID       Client ID (App ID) da aplicação, para os professores conectarem a conta (repasse)
+//   MP_CLIENT_SECRET   Client Secret da aplicação (repasse)
 
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
 
@@ -38,10 +48,10 @@ const CORS = {
 const json = (dados: unknown, status = 200) =>
   new Response(JSON.stringify(dados), { status, headers: { ...CORS, 'Content-Type': 'application/json' } });
 
-async function mp(caminho: string, init: RequestInit = {}) {
+async function mp(caminho: string, init: RequestInit = {}, token = TOKEN) {
   const r = await fetch(MP + caminho, {
     ...init,
-    headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json', ...(init.headers || {}) },
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(init.headers || {}) },
   });
   const corpo = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(`Mercado Pago ${r.status}: ${corpo?.message || JSON.stringify(corpo).slice(0, 200)}`);
@@ -287,6 +297,166 @@ async function acaoFatura(user: any, corpo: any) {
   return json({ erro: 'Ação inválida.' }, 400);
 }
 
+// ---------- Repasse ao professor independente (Split de Pagamentos 1:1) ----------
+const CLIENT_ID = Deno.env.get('MP_CLIENT_ID') || '';
+const CLIENT_SECRET = Deno.env.get('MP_CLIENT_SECRET') || '';
+const SITE = 'https://englishsmart.app.br';
+const DIAS_TURMA = 30;
+
+async function oauthToken(corpo: Record<string, string>) {
+  const r = await fetch(`${MP}/oauth/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_id: CLIENT_ID, client_secret: CLIENT_SECRET, ...corpo }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.access_token) throw new Error(`OAuth ${r.status}: ${d?.message || d?.error || 'sem token'}`);
+  return d;
+}
+
+async function guardarVendedor(inst: string, d: any) {
+  const expira = d.expires_in ? new Date(Date.now() + Number(d.expires_in) * 1000).toISOString() : null;
+  await db.from('mp_vendedores').upsert({
+    instituicao_id: inst, mp_user_id: String(d.user_id || ''), access_token: d.access_token,
+    refresh_token: d.refresh_token || null, expira_em: expira, conectado_em: new Date().toISOString(),
+  });
+}
+
+// Token da conta do professor; renova quando faltam menos de 7 dias para vencer
+async function tokenVendedor(inst: string) {
+  const { data: v } = await db.from('mp_vendedores').select('*').eq('instituicao_id', inst).maybeSingle();
+  if (!v) return null;
+  if (v.refresh_token && v.expira_em && new Date(v.expira_em).getTime() - Date.now() < 7 * 864e5 && CLIENT_ID) {
+    try {
+      const d = await oauthToken({ grant_type: 'refresh_token', refresh_token: v.refresh_token });
+      await guardarVendedor(inst, { ...d, user_id: d.user_id || v.mp_user_id });
+      return d.access_token as string;
+    } catch (e) { console.error('[oauth refresh]', inst, String(e)); }
+  }
+  return v.access_token as string;
+}
+
+// GET ?code=&state= : volta do Mercado Pago depois que o professor autorizou
+async function retornoOAuth(url: URL) {
+  const volta = (st: string) => Response.redirect(`${SITE}/#/escola?aba=financeiro&mp=${st}`, 302);
+  const code = url.searchParams.get('code') || '';
+  const estado = url.searchParams.get('state') || '';
+  if (!code || !/^[a-f0-9-]{36}$/i.test(estado)) return volta('erro');
+  const { data: e } = await db.from('mp_oauth_estados').delete().eq('estado', estado).select('*').maybeSingle();
+  if (!e || Date.now() - new Date(e.criado_em).getTime() > 30 * 60e3) return volta('expirou');
+  try {
+    const d = await oauthToken({ grant_type: 'authorization_code', code, redirect_uri: URL_FUNCAO });
+    await guardarVendedor(e.instituicao_id, d);
+    return volta('ok');
+  } catch (err) {
+    console.error('[oauth]', String(err));
+    return volta('erro');
+  }
+}
+
+async function acaoConectar(user: any) {
+  const { data: inst } = await db.from('instituicoes').select('id, tipo').eq('dono', user.id).maybeSingle();
+  if (!inst || inst.tipo !== 'professor') return json({ erro: 'Apenas professores independentes recebem dos alunos pelo site.' }, 403);
+  if (!CLIENT_ID || !CLIENT_SECRET) return json({ erro: 'O recebimento pelo site ainda não foi ativado. Avise o responsável pela plataforma.' }, 503);
+  await db.from('mp_oauth_estados').delete().lt('criado_em', new Date(Date.now() - 30 * 60e3).toISOString());
+  const estado = crypto.randomUUID();
+  await db.from('mp_oauth_estados').insert({ estado, instituicao_id: inst.id });
+  const q = new URLSearchParams({ client_id: CLIENT_ID, response_type: 'code', platform_id: 'mp', state: estado, redirect_uri: URL_FUNCAO });
+  return json({ link: `https://auth.mercadopago.com.br/authorization?${q}` });
+}
+
+// Pagamento da mensalidade da turma (external_reference = "turma:<id do pagamento>")
+async function aplicarPagTurma(pay: any) {
+  const ref = String(pay.external_reference || '');
+  if (!ref.startsWith('turma:')) return null;
+  const id = ref.slice(6);
+  if (!UUID.test(id)) return null;
+  const { data: pg } = await db.from('pagamentos_turma').select('*').eq('id', id).maybeSingle();
+  if (!pg) return null;
+  if (pay.status === 'approved' && Number(pay.transaction_amount) >= Number(pg.valor) - 0.01) {
+    const { data: virou } = await db.from('pagamentos_turma')
+      .update({ status: 'pago', pago_em: pay.date_approved || new Date().toISOString(), mp_id: String(pay.id), qr_code: null, qr_base64: null })
+      .eq('id', id).eq('status', 'aberto').select('*');
+    if (virou?.length && pg.turma_id && pg.aluno_id) {
+      const { data: ta } = await db.from('turma_alunos').select('pago_ate').eq('turma_id', pg.turma_id).eq('aluno_id', pg.aluno_id).maybeSingle();
+      if (ta) {
+        const base = ta.pago_ate && new Date(ta.pago_ate).getTime() > Date.now() ? new Date(ta.pago_ate) : new Date();
+        base.setDate(base.getDate() + DIAS_TURMA);
+        await db.from('turma_alunos').update({ pago_ate: base.toISOString() }).eq('turma_id', pg.turma_id).eq('aluno_id', pg.aluno_id);
+      }
+    }
+  }
+  const { data } = await db.from('pagamentos_turma').select('*').eq('id', id).maybeSingle();
+  return data;
+}
+
+async function acaoTurma(user: any, corpo: any) {
+  const turmaId = String(corpo.turma || '');
+  if (!UUID.test(turmaId)) return json({ erro: 'Turma inválida.' }, 400);
+  const { data: t } = await db.from('turmas').select('id, nome, cobranca, preco, instituicao_id').eq('id', turmaId).maybeSingle();
+  const { data: ta } = await db.from('turma_alunos').select('status, pago_ate').eq('turma_id', turmaId).eq('aluno_id', user.id).maybeSingle();
+  if (!t || !ta || ta.status !== 'aprovado') return json({ erro: 'Você ainda não foi aprovado nesta turma.' }, 403);
+  if (t.cobranca !== 'aluno' || !t.preco) return json({ erro: 'Nesta turma quem paga é o professor ou a escola.' }, 409);
+  const token = await tokenVendedor(t.instituicao_id);
+  if (!token) return json({ erro: 'O professor ainda não conectou a conta para receber. Avise o seu professor.' }, 503);
+  const limpa = (x: any) => ({ id: x.id, status: x.status, valor: Number(x.valor), qr_code: x.qr_code, qr_base64: x.qr_base64, link: null, expira_em: x.expira_em, pago_em: x.pago_em });
+  const aviso = `${URL_FUNCAO}?vendedor=${t.instituicao_id}`;
+
+  const { data: abertos } = await db.from('pagamentos_turma').select('*').eq('turma_id', t.id).eq('aluno_id', user.id).eq('status', 'aberto').order('criado_em', { ascending: false }).limit(1);
+  let pg = abertos?.[0] || null;
+
+  if (corpo.acao === 'turma_status') {
+    if (!pg) return json({ pagamento: null, pago_ate: ta.pago_ate });
+    const busca = await mp(`/v1/payments/search?external_reference=${encodeURIComponent('turma:' + pg.id)}&sort=date_created&criteria=desc`, {}, token).catch(() => null);
+    for (const pay of busca?.results || []) { const r = await aplicarPagTurma(pay); if (r) pg = r; if (pg.status === 'pago') break; }
+    const { data: ta2 } = await db.from('turma_alunos').select('pago_ate').eq('turma_id', t.id).eq('aluno_id', user.id).maybeSingle();
+    return json({ pagamento: limpa(pg), pago_ate: ta2?.pago_ate || null });
+  }
+
+  const taxa = Number((await db.rpc('taxa_turma')).data || 28.49);
+  const valor = Number(t.preco);
+  if (!pg || Number(pg.valor) !== valor) {
+    if (pg) await db.from('pagamentos_turma').update({ status: 'cancelado' }).eq('id', pg.id);
+    const { data: novo } = await db.from('pagamentos_turma').insert({ turma_id: t.id, aluno_id: user.id, instituicao_id: t.instituicao_id, valor, taxa }).select('*').single();
+    pg = novo;
+  }
+  const descricao = `Mensalidade da turma ${t.nome} (English Smart)`.slice(0, 250);
+
+  if (corpo.acao === 'turma_pix') {
+    if (pg.qr_code && pg.expira_em && new Date(pg.expira_em).getTime() - Date.now() > 5 * 60e3) return json({ pagamento: limpa(pg) });
+    const expira = new Date(Date.now() + 60 * 60e3);
+    const pay = await mp('/v1/payments', {
+      method: 'POST',
+      headers: { 'X-Idempotency-Key': crypto.randomUUID() },
+      body: JSON.stringify({
+        transaction_amount: valor, application_fee: taxa, description: descricao, payment_method_id: 'pix',
+        payer: { email: String(user.email || '').toLowerCase() },
+        external_reference: `turma:${pg.id}`, notification_url: aviso, date_of_expiration: dataMP(expira),
+      }),
+    }, token);
+    const d = pay.point_of_interaction?.transaction_data || {};
+    if (!d.qr_code) return json({ erro: 'O Mercado Pago não gerou o QR Code. O professor precisa ter uma chave Pix cadastrada na conta.' }, 502);
+    const { data: nova } = await db.from('pagamentos_turma').update({ mp_id: String(pay.id), qr_code: d.qr_code, qr_base64: d.qr_code_base64, expira_em: expira.toISOString() })
+      .eq('id', pg.id).select('*').single();
+    return json({ pagamento: limpa(nova) });
+  }
+  if (corpo.acao === 'turma_cartao') {
+    const voltar = /^https:\/\//.test(corpo.voltar || '') ? corpo.voltar : `${SITE}/#/turma?id=${t.id}`;
+    const pref = await mp('/checkout/preferences', {
+      method: 'POST',
+      body: JSON.stringify({
+        items: [{ title: descricao, quantity: 1, unit_price: valor, currency_id: 'BRL' }],
+        marketplace_fee: taxa, external_reference: `turma:${pg.id}`, notification_url: aviso,
+        back_urls: { success: voltar, pending: voltar, failure: voltar }, auto_return: 'approved',
+        payer: { email: String(user.email || '').toLowerCase() },
+        payment_methods: { excluded_payment_types: [{ id: 'ticket' }], installments: 1 },
+      }),
+    }, token);
+    return json({ link: pref.init_point });
+  }
+  return json({ erro: 'Ação inválida.' }, 400);
+}
+
 // Confere a assinatura secreta do webhook (x-signature: ts=...,v1=...)
 async function assinaturaValida(req: Request, idDado: string) {
   if (!SEGREDO_WEBHOOK) return true; // sem segredo configurado: segue, pois os dados são sempre buscados na API
@@ -306,6 +476,21 @@ async function webhook(req: Request, url: URL, corpo: any) {
   const id = String(url.searchParams.get('data.id') || corpo?.data?.id || corpo?.id || '');
   if (!id) return json({ ok: true, ignorado: 'sem id' });
   if (!(await assinaturaValida(req, id))) return json({ erro: 'assinatura inválida' }, 401);
+  // Pagamento feito na conta de um professor (repasse): busca com o token dele
+  const vendedor = url.searchParams.get('vendedor') || '';
+  if (UUID.test(vendedor)) {
+    if (!(tipo === 'payment' || String(corpo?.action || '').startsWith('payment.'))) return json({ ok: true, ignorado: tipo });
+    const token = await tokenVendedor(vendedor);
+    if (!token) return json({ ok: true, ignorado: 'vendedor sem conta conectada' });
+    await db.from('mp_eventos').insert({ tipo: 'payment_turma' });
+    try {
+      await aplicarPagTurma(await mp(`/v1/payments/${id}`, {}, token));
+      return json({ ok: true });
+    } catch (e) {
+      console.error('[webhook turma]', id, String(e));
+      return json({ erro: String(e) }, 500);
+    }
+  }
   if (!TOKEN) return json({ ok: true, ignorado: 'MP_ACCESS_TOKEN não configurado' });
   await db.from('mp_eventos').insert({ tipo: String(tipo || 'desconhecido').slice(0, 60) });
   try {
@@ -335,11 +520,13 @@ async function acaoDoAluno(req: Request, corpo: any) {
     const { data: ev } = await db.from('mp_eventos').select('tipo, recebido_em').order('recebido_em', { ascending: false }).limit(1);
     return json({
       mp_token: !!TOKEN, mp_teste: TOKEN.startsWith('TEST-'), webhook_secret: !!SEGREDO_WEBHOOK,
-      resend: !!Deno.env.get('RESEND_API_KEY'), ultimo_evento: ev?.[0] || null,
+      resend: !!Deno.env.get('RESEND_API_KEY'), ultimo_evento: ev?.[0] || null, repasse: !!(CLIENT_ID && CLIENT_SECRET),
       valores: { mensal: PLANOS.mensal.valor, anual: PLANOS.anual.valor },
     });
   }
   if (String(corpo.acao).startsWith('fatura_')) return await acaoFatura(user, corpo);
+  if (corpo.acao === 'mp_conectar') return await acaoConectar(user);
+  if (String(corpo.acao).startsWith('turma_')) return await acaoTurma(user, corpo);
   const { data: aluno } = await db.from('alunos').select('id, nome, email').eq('id', user.id).maybeSingle();
   if (!aluno) return json({ erro: 'Apenas alunos podem assinar.' }, 403);
   if (!TOKEN) return json({ erro: 'Pagamentos ainda não configurados. Avise o responsável pela plataforma.' }, 503);
@@ -433,8 +620,9 @@ async function acaoDoAluno(req: Request, corpo: any) {
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
-  if (req.method !== 'POST') return json({ ok: true, servico: 'English Smart · Mercado Pago' });
   const url = new URL(req.url);
+  if (req.method === 'GET' && url.searchParams.has('state')) return await retornoOAuth(url);
+  if (req.method !== 'POST') return json({ ok: true, servico: 'English Smart · Mercado Pago' });
   const corpo = await req.json().catch(() => ({}));
   try {
     if (corpo?.acao) return await acaoDoAluno(req, corpo);

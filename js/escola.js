@@ -14,6 +14,35 @@
   let painelFiltro = { turma: '', dias: 30 };
 
   const ehDono = () => !!p?.instituicao;
+  // Professor independente: pode receber dos alunos pelo site (repasse do Mercado Pago)
+  const recebeDeAlunos = () => p?.instituicao?.tipo === 'professor' && !App.modoApp();
+  const chamarMP = async (acao, extra = {}) => {
+    const { data, error } = await sb.functions.invoke('mercadopago', { body: { acao, ...extra } });
+    if (error) { let m = 'Não foi possível falar com o Mercado Pago agora.'; try { m = (await error.context.json()).erro || m; } catch {} throw new Error(m); }
+    if (data?.erro) throw new Error(data.erro);
+    return data;
+  };
+  // Campos "quem paga a turma" (professor independente)
+  const camposCobranca = (pref, t = {}) => `
+    <fieldset class="grid gap-2">
+      <legend class="text-sm font-medium text-slate-600 mb-1">Quem paga o acesso dos alunos</legend>
+      <label class="flex items-start gap-2 text-sm"><input type="radio" name="${pref}cob" value="instituicao" ${t.cobranca !== 'aluno' ? 'checked' : ''} class="mt-1 accent-brand-red" /><span><b class="text-navy-900">Eu pago a plataforma</b> · ${brl(PLANO.preco * 0.95)} por aluno/mês na minha fatura</span></label>
+      <label class="flex items-start gap-2 text-sm"><input type="radio" name="${pref}cob" value="aluno" ${t.cobranca === 'aluno' ? 'checked' : ''} class="mt-1 accent-brand-red" /><span><b class="text-navy-900">Os alunos me pagam pelo site</b> · você define a mensalidade e recebe na sua conta Mercado Pago</span></label>
+      <div data-preco class="${t.cobranca === 'aluno' ? '' : 'hidden'} pl-6"><label class="block text-xs font-medium text-slate-600 mb-1">Mensalidade por aluno (R$)</label><input name="${pref}preco" type="number" min="35" max="999" step="0.01" value="${t.preco || ''}" placeholder="79.90" inputmode="decimal" class="campo !py-2 max-w-[10rem]" /></div>
+    </fieldset>`;
+  const ligarCobranca = (raizForm, pref) => raizForm.querySelectorAll(`input[name=${pref}cob]`).forEach((r) => r.addEventListener('change', () => {
+    raizForm.querySelector('[data-preco]').classList.toggle('hidden', raizForm.querySelector(`input[name=${pref}cob]:checked`).value !== 'aluno');
+  }));
+  async function salvarCobranca(turmaId, raizForm, pref, atual = {}) {
+    const cob = raizForm.querySelector(`input[name=${pref}cob]:checked`)?.value;
+    if (!cob) return true;
+    const preco = Number(String(raizForm.querySelector(`[name=${pref}preco]`)?.value || '').replace(',', '.'));
+    if (cob === atual.cobranca && (cob !== 'aluno' || preco === Number(atual.preco))) return true;
+    if (cob === 'aluno' && atual.cobranca !== 'aluno' && atual.aprovados > 0 && !confirm('Os alunos já aprovados nesta turma vão precisar pagar a mensalidade para continuar com acesso às lições. Continuar?')) return false;
+    const { error } = await sb.rpc('definir_cobranca_turma', { p_turma: turmaId, p_cobranca: cob, p_preco: cob === 'aluno' ? preco : null });
+    if (error) { App.toast(error.message); return false; }
+    return true;
+  }
   const ehEscola = () => p?.instituicao?.tipo === 'escola';
   const vinculoOk = () => ehDono() || p?.vinculo?.status === 'aprovado';
 
@@ -175,6 +204,7 @@
         <div><label for="tDesc" class="block text-sm font-medium text-slate-600 mb-1">Descrição (opcional)</label><input id="tDesc" maxlength="300" placeholder="Terças e quintas, 8h" class="campo" /></div>
         ${ehEscola() ? `<div><label for="tProf" class="block text-sm font-medium text-slate-600 mb-1">Professor</label><select id="tProf" class="campo">${opcoesProf('')}</select></div>` : ''}
         <button type="submit" class="font-semibold bg-brand-red hover:bg-brand-redDark text-white rounded-xl px-6 py-3 transition">Criar turma</button>
+        ${recebeDeAlunos() ? `<div class="md:col-span-3 border-t border-slate-100 pt-3">${camposCobranca('n')}</div>` : ''}
       </form>
       <div class="mt-5 grid md:grid-cols-2 xl:grid-cols-3 gap-4">
         ${(turmas || []).map((t) => `
@@ -188,6 +218,7 @@
               <button type="button" data-copiar="${esc(t.codigo)}" class="text-xs font-semibold text-navy-600 hover:underline">Copiar convite</button>
             </div>
             <p class="mt-3 text-sm text-slate-600"><b class="text-navy-900">${t.aprovados}</b> aluno(s)${t.pendentes ? ` · <b class="text-amber-700">${t.pendentes} pedido(s)</b>` : ''}</p>
+            ${t.cobranca === 'aluno' && !App.modoApp() ? `<p class="mt-1 text-xs font-semibold text-emerald-800 bg-emerald-50 rounded-lg px-2.5 py-1.5">Alunos pagam ${brl(t.preco)}/mês · ${t.pagantes} em dia</p>` : ''}
             <div class="mt-auto pt-4 flex flex-wrap gap-2">
               <a href="#/turma?id=${t.id}&aba=alunos" class="text-sm font-semibold bg-navy-900 hover:bg-navy-800 text-white rounded-lg px-3 py-2">${t.pendentes ? 'Aprovar alunos' : 'Alunos'}</a>
               <a href="#/turma?id=${t.id}&aba=aulas" class="text-sm font-semibold border border-slate-200 text-navy-900 hover:border-navy-900 rounded-lg px-3 py-2">Aulas e vídeos</a>
@@ -198,22 +229,25 @@
               <input name="nome" maxlength="60" value="${esc(t.nome)}" class="campo !py-2" aria-label="Nome da turma" />
               <input name="descricao" maxlength="300" value="${esc(t.descricao || '')}" placeholder="Descrição" class="campo !py-2" aria-label="Descrição" />
               ${ehEscola() ? `<select name="professor" class="campo !py-2" aria-label="Professor">${opcoesProf(t.professor_id === p.id ? '' : t.professor_id)}</select>` : ''}
+              ${recebeDeAlunos() ? camposCobranca('e', t) : ''}
               <button type="submit" class="font-semibold bg-navy-900 text-white rounded-lg px-3 py-2 text-sm">Salvar</button>
             </form>
           </article>`).join('') || '<div class="md:col-span-2 xl:col-span-3 bg-white rounded-2xl border border-dashed border-slate-300 p-8 text-center text-slate-500">Crie sua primeira turma e envie o código ou o link de convite para os alunos.</div>'}
       </div>
       <div class="mt-5 bg-sky-50 border border-sky-200 rounded-2xl p-4 text-sm text-sky-900">
-        <b>Como os alunos entram:</b> eles criam a conta de aluno (ou entram) e usam o código da turma em <i>Minhas turmas</i>, ou abrem o link de convite. Você aprova cada pedido aqui. ${App.modoApp() ? 'Alunos aprovados ganham acesso às lições enquanto a conta da instituição estiver ativa.' : `Alunos aprovados entram na fatura ${ehDono() ? `com <b>${p.instituicao.desconto}% de desconto</b>` : 'da escola'} e ganham acesso às lições quando a fatura estiver paga.`}
+        <b>Como os alunos entram:</b> eles criam a conta de aluno (ou entram) e usam o código da turma em <i>Minhas turmas</i>, ou abrem o link de convite. Você aprova cada pedido aqui. ${App.modoApp() ? 'Alunos aprovados ganham acesso às lições enquanto a conta da instituição estiver ativa.' : `Alunos aprovados entram na fatura ${ehDono() ? `com <b>${p.instituicao.desconto}% de desconto</b>` : 'da escola'} e ganham acesso às lições quando a fatura estiver paga.${recebeDeAlunos() ? ' Nas turmas em que <b>os alunos pagam você</b>, eles não entram na sua fatura: cada um paga a mensalidade pelo site e o valor cai na sua conta Mercado Pago.' : ''}`}
       </div>`;
     el('formTurma').addEventListener('submit', async (e) => {
       e.preventDefault();
       const nome = el('tNome').value.trim();
       if (nome.length < 2) return App.toast('Dê um nome à turma.');
-      const { error: er } = await sb.rpc('salvar_turma_edu', { p_id: null, p_nome: nome, p_descricao: el('tDesc').value.trim() || null, p_professor: el('tProf')?.value || null });
+      const { data: nova, error: er } = await sb.rpc('salvar_turma_edu', { p_id: null, p_nome: nome, p_descricao: el('tDesc').value.trim() || null, p_professor: el('tProf')?.value || null });
       if (er) return App.toast(er.message);
+      if (recebeDeAlunos() && !(await salvarCobranca(nova.id, el('formTurma'), 'n', { cobranca: 'instituicao' }))) { abaTurmas(raiz); return; }
       App.toast('Turma criada! Copie o convite e envie para os alunos.');
       abaTurmas(raiz);
     });
+    if (recebeDeAlunos()) { ligarCobranca(el('formTurma'), 'n'); raiz.querySelectorAll('[data-form-editar]').forEach((f) => ligarCobranca(f, 'e')); }
     raiz.querySelectorAll('[data-copiar]').forEach((b) => b.addEventListener('click', async () => {
       const link = Turma.linkTurma(b.dataset.copiar);
       try { await navigator.clipboard.writeText(link); App.toast('Link de convite copiado.'); } catch { prompt('Copie o link:', link); }
@@ -224,6 +258,7 @@
       const fd = new FormData(f);
       const { error: er } = await sb.rpc('salvar_turma_edu', { p_id: f.dataset.formEditar, p_nome: fd.get('nome'), p_descricao: fd.get('descricao') || null, p_professor: fd.get('professor') || null });
       if (er) return App.toast(er.message);
+      if (recebeDeAlunos() && !(await salvarCobranca(f.dataset.formEditar, f, 'e', (turmas || []).find((x) => x.id === f.dataset.formEditar)))) return;
       App.toast('Turma atualizada.'); abaTurmas(raiz);
     }));
     raiz.querySelectorAll('[data-excluir]').forEach((b) => b.addEventListener('click', async () => {
@@ -265,16 +300,71 @@
   }
 
   // ======================= FINANCEIRO =======================
+  // Professor independente: receber a mensalidade dos alunos direto na conta Mercado Pago
+  async function secaoRecebimentos(caixa) {
+    const { data: r, error } = await sb.rpc('meus_recebimentos');
+    if (error || !r?.pode) { caixa.innerHTML = ''; return; }
+    const liquido = Number(r.mes.bruto) - Number(r.mes.taxa);
+    caixa.innerHTML = `
+      <section class="mb-4 bg-white rounded-2xl border-2 ${r.conectado ? 'border-emerald-200' : 'border-navy-900'} p-5 md:p-6">
+        <div class="flex flex-col md:flex-row md:items-start gap-4">
+          <span class="w-12 h-12 shrink-0 rounded-xl ${r.conectado ? 'bg-emerald-600' : 'bg-navy-900'} text-white grid place-items-center">${Icone('cartao', 'w-6 h-6')}</span>
+          <div class="flex-1">
+            <h3 class="font-bold text-navy-900 text-lg">Receber dos alunos pelo site</h3>
+            ${r.conectado
+              ? `<p class="text-sm text-slate-600">Conta Mercado Pago conectada (${esc(r.conta)}) desde ${dia(r.conectado_em)}. Nas turmas em que os alunos pagam, cada mensalidade cai direto nessa conta; a plataforma fica com <b>${brl(r.taxa)}</b> por aluno/mês.</p>`
+              : `<p class="text-sm text-slate-600">Conecte a sua conta do Mercado Pago e escolha, em cada turma, quanto os alunos pagam por mês. O aluno paga por Pix ou cartão e o Mercado Pago divide na hora: <b>${brl(r.taxa)}</b> por aluno/mês ficam com a plataforma e o restante cai na sua conta. O Mercado Pago também desconta a tarifa dele, que você vê no app do Mercado Pago.</p>`}
+          </div>
+          <div class="shrink-0">${r.conectado
+            ? '<button type="button" id="btnDesconectarMP" class="text-sm font-semibold border border-slate-200 text-slate-600 hover:text-red-700 rounded-xl px-4 py-2">Desconectar</button>'
+            : '<button type="button" id="btnConectarMP" class="font-semibold bg-brand-red hover:bg-brand-redDark text-white rounded-xl px-5 py-3">Conectar minha conta Mercado Pago</button>'}</div>
+        </div>
+        ${r.conectado ? `
+          <div class="mt-5 grid sm:grid-cols-3 gap-3">
+            ${kpi('Recebido neste mês', brl(r.mes.bruto), 'pago pelos alunos')}
+            ${kpi('Taxa da plataforma', brl(r.mes.taxa), `${brl(r.taxa)} por mensalidade`)}
+            ${kpi('Seu líquido', brl(liquido), 'antes da tarifa do Mercado Pago', 'text-emerald-700')}
+          </div>
+          <div class="mt-4 grid md:grid-cols-2 gap-4">
+            <div>
+              <p class="text-sm font-semibold text-navy-900">Turmas em que os alunos pagam</p>
+              <ul class="mt-2 divide-y divide-slate-100 text-sm">${(r.turmas || []).map((t) => `<li class="py-2 flex justify-between gap-3"><span class="truncate">${esc(t.nome)}</span><span class="shrink-0 text-slate-600">${brl(t.preco)}/mês · <b class="text-navy-900">${t.pagantes}</b> de ${t.aprovados} em dia</span></li>`).join('') || '<li class="py-2 text-slate-500">Nenhuma ainda. Em <b>Turmas</b>, edite uma turma e escolha "Os alunos me pagam pelo site".</li>'}</ul>
+            </div>
+            <div class="overflow-x-auto">
+              <p class="text-sm font-semibold text-navy-900">Últimos pagamentos</p>
+              <table class="mt-2 w-full text-sm min-w-[22rem]"><tbody class="divide-y divide-slate-100">${(r.pagamentos || []).slice(0, 15).map((x) => `<tr><td class="py-2">${dia(x.pago_em)}</td><td class="truncate max-w-[9rem]">${esc(x.aluno || '—')}</td><td class="text-slate-500 truncate max-w-[8rem]">${esc(x.turma || '—')}</td><td class="text-right font-semibold">${brl(Number(x.valor) - Number(x.taxa))}</td></tr>`).join('') || '<tr><td class="py-2 text-slate-500">Nenhum pagamento ainda.</td></tr>'}</tbody></table>
+            </div>
+          </div>` : ''}
+      </section>`;
+    el('btnConectarMP')?.addEventListener('click', async (e) => {
+      const bt = e.currentTarget; setLoading(bt, true);
+      try { const { link } = await chamarMP('mp_conectar'); location.href = link; }
+      catch (err) { App.toast(err.message); setLoading(bt, false, 'Conectar minha conta Mercado Pago'); }
+    });
+    el('btnDesconectarMP')?.addEventListener('click', async () => {
+      if (!confirm('Desconectar a conta Mercado Pago? Você deixa de receber pelo site.')) return;
+      const { error: er } = await sb.rpc('desconectar_mp');
+      if (er) return App.toast(er.message);
+      App.toast('Conta desconectada.'); secaoRecebimentos(caixa);
+    });
+  }
+
   async function abaFinanceiro(raiz) {
+    const retornoMP = new URLSearchParams(location.hash.split('?')[1] || '').get('mp');
+    if (retornoMP) {
+      history.replaceState(null, '', '#/escola?aba=financeiro');
+      App.toast(retornoMP === 'ok' ? 'Conta Mercado Pago conectada! Agora escolha as turmas em que os alunos pagam você.' : retornoMP === 'expirou' ? 'O pedido de conexão expirou. Tente conectar de novo.' : 'Não foi possível conectar a conta Mercado Pago. Tente de novo.');
+    }
     const [{ data: pv, error }, { data: faturas }] = await Promise.all([sb.rpc('previsao_fatura'), sb.rpc('minhas_faturas')]);
     if (error) { raiz.innerHTML = `<p class="text-red-700">${esc(error.message)}</p>`; return; }
     const aberta = (faturas || []).find((f) => f.status === 'aberta');
     const precoUnit = (c) => (c === 'anual' ? PLANO_ANUAL.preco : PLANO.preco);
     const comDesc = (c) => precoUnit(c) * (100 - pv.desconto) / 100;
     raiz.innerHTML = `
+      <div id="caixaRecebimentos"></div>
       <div class="grid lg:grid-cols-3 gap-4">
         <section class="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 md:p-6">
-          <h3 class="font-bold text-navy-900">Próxima cobrança</h3>
+          <h3 class="font-bold text-navy-900">${recebeDeAlunos() ? 'Sua fatura (turmas que você paga)' : 'Próxima cobrança'}</h3>
           <div class="mt-4 grid sm:grid-cols-3 gap-3">
             ${kpi('Alunos aprovados', pv.qtd, 'contados uma vez, mesmo em 2 turmas')}
             ${kpi('Por aluno', brl(comDesc(pv.ciclo)), `<s>${brl(pv.valor_unit)}</s> −${pv.desconto}% · ${pv.ciclo === 'anual' ? 'por ano' : 'por mês'}`, 'text-emerald-700')}
@@ -313,6 +403,7 @@
         </table>
       </section>`;
 
+    if (recebeDeAlunos()) secaoRecebimentos(el('caixaRecebimentos'));
     raiz.querySelectorAll('input[name=ciclo]').forEach((r) => r.addEventListener('change', async () => {
       const { error: er } = await sb.rpc('atualizar_instituicao', { p_nome: p.instituicao.nome, p_documento: p.instituicao.documento || null, p_ciclo: r.value });
       if (er) return App.toast(er.message);
