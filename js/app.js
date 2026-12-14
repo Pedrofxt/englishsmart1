@@ -236,7 +236,7 @@ const App = (() => {
       </div>
       <div class="py-1">
         ${p.papel === 'educador' ? item('#/escola', 'grafico', p.subtipo === 'escola' ? 'Painel da escola' : 'Painel do professor') + item('#/escola?aba=turmas', 'grupo', 'Turmas') : item('#/perfil', 'usuario', 'Meu perfil')}
-        ${p.papel === 'admin' ? item('#/admin', 'grafico', 'Portal do administrador') : p.papel === 'aluno' ? item('#/curso', 'capelo', 'Minha trilha') : ''}
+        ${p.papel === 'admin' ? item('#/admin', 'grafico', 'Portal do administrador') + item('#/curso', 'capelo', 'Ver o curso') : p.papel === 'aluno' ? item('#/curso', 'capelo', 'Minha trilha') : ''}
         ${p.papel === 'aluno' ? item('#/turmas', 'grupo', 'Minhas turmas') : ''}
         ${item('#/comunidade', 'conversa', 'Comunidade')}
         ${p.papel === 'admin' || p.nivel_num ? item('#/revisao', 'brilho', 'Revisão inteligente') : ''}
@@ -259,6 +259,23 @@ const App = (() => {
 
   // ---------- Telas ----------
   function registrar(nome, tela) { telas[nome] = tela; }
+
+  // Administrador: botão "Ver o curso" no topo do portal (visível também no celular) e faixa do modo
+  // administrador na trilha com o texto quebrando direito em telas pequenas
+  function acessoAdminAoCurso() {
+    const link = document.querySelector('[data-view="admin"] header a[href="#/curso"]');
+    if (link) {
+      link.className = 'inline-flex items-center gap-2 text-sm font-semibold text-white bg-white/10 hover:bg-white/20 px-4 py-2 rounded-lg transition';
+      link.title = 'Ver o curso como os alunos veem';
+      link.innerHTML = `${Icone('capelo', 'w-4 h-4 shrink-0')}Ver o curso`;
+      link.parentElement.classList.replace('gap-1', 'gap-2');
+    }
+    const texto = document.querySelector('#faixaAdmin > span');
+    if (texto) {
+      texto.className = 'inline-flex items-start gap-2';
+      texto.innerHTML = `${Icone('olho', 'w-4 h-4 shrink-0 mt-0.5')}<span>Você está vendo o curso como <strong>administrador</strong>: todos os níveis e trilhas extras estão abertos e nada é salvo.</span>`;
+    }
+  }
 
   let telaAtual = '';
   function mostrar(nome) {
@@ -408,6 +425,7 @@ const App = (() => {
       instalar = null;
       document.querySelectorAll('[data-instalar]').forEach((x) => x.classList.add('hidden'));
     }));
+    acessoAdminAoCurso();
     if (!sb) { mostrar('inicio'); return; } // biblioteca do Supabase não carregou: config.js já avisa na tela
     // Link de "esqueci minha senha" aberto com o site publicado: o Supabase devolve #access_token=...&type=recovery
     const hashInicial = location.hash;
